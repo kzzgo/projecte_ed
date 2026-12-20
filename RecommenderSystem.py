@@ -106,7 +106,10 @@ class RecommenderSystem:
         self.similituds_centres = {}     # clau -> similitud amb cada centre
         self.veins_precalculats = {}     # Fase 2: clau -> [claus ordenades]
         self.nodes_amb_prompt = []       # Fase 3: [(clau, vector)]
-        self.graf = {}                   # Fase 3: clau -> [(pes, vei)]
+        # Fase 3: graf. Per cada node, diccionari vei -> pes amb les arestes
+        # inserides de mes curta a mes llarga (els diccionaris guarden l'ordre)
+        self.dic_graf = {}
+        self.graf_complet = False
         self.ordre_nodes = []            # Fase 3: claus en l'ordre del graf
         self.posicio_node = {}           # Fase 3: clau -> posicio
         self.files_fetes = 0             # Fase 3: files del graf acabades
@@ -253,12 +256,12 @@ class RecommenderSystem:
 
     def _construir_graf(self):
         # comparo cada parell d'imatges amb prompt una sola vegada i guardo
-        # l'aresta (als dos sentits) si la similitud arriba al llindar
+        # l'aresta (als dos sentits) si la similitud passa del llindar
         claus = [clau for clau, vec in self.nodes_amb_prompt]
         vectors = [vec for clau, vec in self.nodes_amb_prompt]
         self.ordre_nodes = claus
         self.posicio_node = {clau: posicio for posicio, clau in enumerate(claus)}
-        self.graf = {clau: [] for clau in claus}
+        arestes_de = {clau: [] for clau in claus}
         total = len(claus)
         self.files_fetes = 0
         for posicio in range(total - 1):
@@ -266,105 +269,176 @@ class RecommenderSystem:
                 break
             clau = claus[posicio]
             similituds = self._similituds(vectors[posicio], vectors[posicio + 1:])
-            arestes = self.graf[clau]
+            arestes = arestes_de[clau]
             for desplacament, similitud in enumerate(similituds):
                 if similitud > LLINDAR_ARESTA:
                     vei = claus[posicio + 1 + desplacament]
                     # max per si la similitud surt 1.0000001 (imatges repetides)
                     pes = max(0.0, 1.0 - similitud)
                     arestes.append((pes, vei))
-                    self.graf[vei].append((pes, clau))
+                    arestes_de[vei].append((pes, clau))
             self.files_fetes = posicio + 1
         if self.files_fetes >= total - 1:
             self.files_fetes = total
-        # arestes ordenades de mes curta a mes llarga: el Dijkstra pot parar
-        # de mirar-les quan ja no poden millorar el cami trobat
-        for arestes in self.graf.values():
-            arestes.sort()
+        self.graf_complet = (self.files_fetes >= total)
 
-    def _arestes_node(self, clau):
-        # arestes completes d'un node del graf. Si el preprocess no va acabar
-        # totes les files, a aquest node li falten les arestes cap als nodes
-        # de les files no fetes: les calculo ara (nomes un cop)
-        posicio = self.posicio_node[clau]
-        if posicio >= self.files_fetes and clau not in self.completats_tard:
-            vec = self.vectors[clau]
-            pendents = self.ordre_nodes[self.files_fetes:]
-            similituds = self._similituds(vec, [self.vectors[altra] for altra in pendents])
-            arestes = self.graf[clau]
-            for similitud, altra in zip(similituds, pendents):
-                if similitud > LLINDAR_ARESTA and altra != clau:
-                    arestes.append((max(0.0, 1.0 - similitud), altra))
-            arestes.sort()
-            self.completats_tard.add(clau)
-        return self.graf[clau]
+        # passo a llistes ordenades per pes (de mes curta a mes llarga) + diccionari
+        for clau in claus:
+            self._guardar_arestes(clau, arestes_de.pop(clau))
 
-    def _arestes_extrem(self, clau, altre_extrem):
-        # arestes d'un extrem que no te prompt (no es al graf precalculat)
+    def _guardar_arestes(self, clau, arestes):
+        arestes.sort()
+        self.dic_graf[clau] = {vei: pes for pes, vei in arestes}
+
+    def _completar_node(self, clau):
+        # si el preprocess no va acabar totes les files, al node li falten
+        # les arestes cap als nodes de les files no fetes: les calculo ara
+        if self.posicio_node[clau] < self.files_fetes or clau in self.completats_tard:
+            return
+        vec = self.vectors[clau]
+        pendents = self.ordre_nodes[self.files_fetes:]
+        similituds = self._similituds(vec, [self.vectors[altra] for altra in pendents])
+        arestes = [(pes, vei) for vei, pes in self.dic_graf[clau].items()]
+        for similitud, altra in zip(similituds, pendents):
+            if similitud > LLINDAR_ARESTA and altra != clau:
+                arestes.append((max(0.0, 1.0 - similitud), altra))
+        self._guardar_arestes(clau, arestes)
+        self.completats_tard.add(clau)
+
+    def _afegir_extrem(self, clau, altre_extrem, tocats):
+        # un extrem sense prompt no es al graf: l'afegeixo nomes per a
+        # aquesta consulta (tocats guarda que cal desfer despres)
         vec = self.vectors[clau]
         claus = [altra for altra, vec_altra in self.nodes_amb_prompt]
         similituds = self._similituds(vec, [vec_altra for altra, vec_altra in self.nodes_amb_prompt])
-        arestes = [(max(0.0, 1.0 - similitud), altra) for similitud, altra in zip(similituds, claus)
+        arestes = [(max(0.0, 1.0 - similitud), altra)
+                   for similitud, altra in zip(similituds, claus)
                    if similitud > LLINDAR_ARESTA and altra != clau]
-        similitud_extrems = self._dot(vec, self.vectors[altre_extrem])
-        if altre_extrem not in self.graf and similitud_extrems > LLINDAR_ARESTA:
-            arestes.append((max(0.0, 1.0 - similitud_extrems), altre_extrem))
-        arestes.sort()
-        return arestes
+        if altre_extrem in self.dic_graf and altre_extrem not in self.posicio_node:
+            # l'altre extrem tampoc te prompt i ja s'ha afegit
+            similitud = self._dot(vec, self.vectors[altre_extrem])
+            if similitud > LLINDAR_ARESTA:
+                arestes.append((max(0.0, 1.0 - similitud), altre_extrem))
+        self._guardar_arestes(clau, arestes)
+        tocats.append((clau, None))
+        # als veins l'afegeixo al final (fora d'ordre): no cal empenyer mai
+        # un extrem, perque ja es tancat al seu costat de la cerca i el
+        # Dijkstra el troba amb la interseccio
+        for pes, vei in arestes:
+            if vei in self.posicio_node:
+                self._completar_node(vei)
+            self.dic_graf[vei][clau] = pes
+            tocats.append((vei, clau))
+
+    def _desfer_extrems(self, tocats):
+        for node, extrem in reversed(tocats):
+            if extrem is None:
+                del self.dic_graf[node]
+            else:
+                del self.dic_graf[node][extrem]
 
     def _dijkstra(self, inici, final):
+        # cami de pes minim entre inici i final (llista de claus o None)
+        tocats = []
+        try:
+            for extrem, altre in ((inici, final), (final, inici)):
+                if extrem not in self.posicio_node:
+                    self._afegir_extrem(extrem, altre, tocats)
+            return self._dijkstra_bidireccional(inici, final)
+        finally:
+            self._desfer_extrems(tocats)
+
+    def _dijkstra_bidireccional(self, inici, final):
         # Dijkstra des dels dos extrems alhora (el graf no te direccio).
-        # S'atura quan cap cami nou pot millorar el millor trobat.
-        # Els extrems sense prompt no son al graf: calculo les seves arestes
-        arestes_extra = {}
-        arribades = {}    # extrem sense prompt -> {vei: pes}
-        for extrem, altre in ((inici, final), (final, inici)):
-            if extrem not in self.graf:
-                arestes_extra[extrem] = self._arestes_extrem(extrem, altre)
-                arribades[extrem] = {vei: pes for pes, vei in arestes_extra[extrem]}
+        #  - cota inicial: el millor cami directe o de 2 salts
+        #  - nomes s'empenyen les arestes que encara poden millorar el millor
+        #    cami: son les primeres del diccionari ordenat, paro amb un break
+        #  - les trobades amb l'altre costat es busquen amb una interseccio
+        #    de conjunts (es fa en C, molt mes rapid que recorrer les arestes)
+        #  - s'atura quan cap cami nou pot millorar el millor trobat
+        dic_graf = self.dic_graf
+        completar = None if self.graf_complet else self._completar_node
+        if completar is not None:
+            for extrem in (inici, final):
+                if extrem in self.posicio_node:
+                    completar(extrem)
+        heappop = heapq.heappop
+        heappush = heapq.heappush
+        infinit = float("inf")
 
-        def arestes_de(node):
-            if node in arestes_extra:
-                return arestes_extra[node]
-            arestes = self._arestes_node(node) if node in self.graf else []
-            if arribades:
-                afegides = [(pesos[node], extrem) for extrem, pesos in arribades.items()
-                            if node in pesos]
-                if afegides:
-                    arestes = sorted(arestes + afegides)
-            return arestes
-
-        distancies = ({inici: 0.0}, {final: 0.0})
-        anteriors = ({inici: None}, {final: None})
-        cues = ([(0.0, inici)], [(0.0, final)])
-        tancats = (set(), set())
-        millor_cost = float("inf")
+        dist_inici = {inici: 0.0}
+        dist_final = {final: 0.0}
+        anterior_inici = {inici: None}
+        anterior_final = {final: None}
+        tancats_inici = set()
+        tancats_final = set()
+        millor_cost = infinit
         node_trobada = None
 
-        while cues[0] and cues[1]:
-            if cues[0][0][0] + cues[1][0][0] >= millor_cost:
+        # cota inicial: cami directe o de 2 salts (veins comuns)
+        veins_a = dic_graf[inici]
+        veins_b = dic_graf[final]
+        if final in veins_a:
+            millor_cost = veins_a[final]
+            node_trobada = final
+            dist_inici[final] = millor_cost
+            anterior_inici[final] = inici
+        for mig in (veins_a.keys() & veins_b.keys()):
+            cost = veins_a[mig] + veins_b[mig]
+            if cost < millor_cost:
+                millor_cost = cost
+                node_trobada = mig
+        if node_trobada is not None and node_trobada != final:
+            dist_inici[node_trobada] = veins_a[node_trobada]
+            anterior_inici[node_trobada] = inici
+            dist_final[node_trobada] = veins_b[node_trobada]
+            anterior_final[node_trobada] = final
+
+        cua_inici = [(0.0, inici)]
+        cua_final = [(0.0, final)]
+        while cua_inici and cua_final:
+            top_inici = cua_inici[0][0]
+            top_final = cua_final[0][0]
+            if top_inici + top_final >= millor_cost:
                 break
             # avanço pel costat amb la distancia mes petita
-            costat = 0 if cues[0][0][0] <= cues[1][0][0] else 1
-            altre = 1 - costat
-            distancia, node = heapq.heappop(cues[costat])
-            if node in tancats[costat]:
+            if top_inici <= top_final:
+                cua, dist, anterior, tancats = cua_inici, dist_inici, anterior_inici, tancats_inici
+                dist_altre, tancats_altre, top_altre = dist_final, tancats_final, top_final
+            else:
+                cua, dist, anterior, tancats = cua_final, dist_final, anterior_final, tancats_final
+                dist_altre, tancats_altre, top_altre = dist_inici, tancats_inici, top_inici
+            distancia, node = heappop(cua)
+            if node in tancats:
                 continue
-            tancats[costat].add(node)
-            distancies_costat = distancies[costat]
-            distancies_altre = distancies[altre]
-            for pes, vei in arestes_de(node):
-                nova = distancia + pes
-                if nova >= millor_cost:
-                    break      # la resta d'arestes son encara mes llargues
-                if nova < distancies_costat.get(vei, float("inf")):
-                    distancies_costat[vei] = nova
-                    anteriors[costat][vei] = node
-                    heapq.heappush(cues[costat], (nova, vei))
-                # si l'altra cerca ja ha arribat al vei, tinc un cami
-                if vei in distancies_altre and nova + distancies_altre[vei] < millor_cost:
-                    millor_cost = nova + distancies_altre[vei]
+            tancats.add(node)
+            if completar is not None and node in self.posicio_node:
+                completar(node)
+            arestes = dic_graf[node]
+            # trobades amb els nodes ja tancats de l'altre costat
+            for vei in (arestes.keys() & tancats_altre):
+                cost = distancia + arestes[vei] + dist_altre[vei]
+                if cost < millor_cost:
+                    millor_cost = cost
                     node_trobada = vei
+                    nova = distancia + arestes[vei]
+                    if nova < dist.get(vei, infinit):
+                        dist[vei] = nova
+                        anterior[vei] = node
+            # arestes prou curtes per poder millorar el millor cami
+            limit = millor_cost - distancia - top_altre
+            if limit <= 0:
+                continue
+            for vei, pes in arestes.items():
+                if pes >= limit:
+                    break
+                if vei in tancats_altre:
+                    continue
+                nova = distancia + pes
+                if nova < dist.get(vei, infinit):
+                    dist[vei] = nova
+                    anterior[vei] = node
+                    heappush(cua, (nova, vei))
 
         if node_trobada is None:
             return None
@@ -373,13 +447,13 @@ class RecommenderSystem:
         node = node_trobada
         while node is not None:
             cami.append(node)
-            node = anteriors[0][node]
+            node = anterior_inici[node]
         cami.reverse()
         # tros des del punt de trobada fins al final
-        node = anteriors[1][node_trobada]
+        node = anterior_final[node_trobada]
         while node is not None:
             cami.append(node)
-            node = anteriors[1][node]
+            node = anterior_final[node]
         return cami
 
     def _cami_pel_punt_mig(self, inici, final):
