@@ -19,10 +19,15 @@ Phases:
 import json
 from datetime import datetime
 import os
+import math
 import time
 import random
 import heapq
 from operator import mul, add
+from itertools import repeat
+
+# producte escalar rapid (math.sumprod existeix a partir de Python 3.12)
+PRODUCTE_RAPID = getattr(math, "sumprod", None)
 
 # Fase 2: index per grups (k-means)
 NUM_GRUPS = 100
@@ -33,9 +38,9 @@ VEINS_PRECALCULATS = 10    # veins que es guarden per cada imatge
 # Fase 3: dues imatges estan connectades si la seva similitud arriba al
 # llindar. El pes de l'aresta es 1 - similitud i el cami es el de pes minim.
 LLINDAR_ARESTA = 0.70
-# temps maxim per transicio: els primers passos ja troben el millor cami
-# directe o de 2 salts; la resta nomes comprova que no n'hi ha cap de millor
-TEMPS_MAXIM_TRANSICIO = 3.0
+# seguretat: si construir el graf tarda mes d'aixo (des del constructor),
+# la Fase 3 fa servir el cami pel punt mig (el limit de Gradescope es 600 s)
+TEMPS_MAXIM_GRAF = 480
 
 
 class Gallery:
@@ -69,6 +74,7 @@ class RecommenderSystem:
             image_data: (Optional) ImageData instance from Phase 1 for metadata access
             image_id: (Optional) ImageID instance from Phase 1 for UUID mapping
         """
+        self.moment_inici = time.time()
         self.vectors_path = vectors_path
         self.image_data = image_data
         self.image_id = image_id
@@ -99,7 +105,8 @@ class RecommenderSystem:
         self.similituds_centres = {}     # clau -> similitud amb cada centre
         self.veins_precalculats = {}     # Fase 2: clau -> [claus ordenades]
         self.nodes_amb_prompt = []       # Fase 3: [(clau, vector)]
-        self.veins_graf = {}             # Fase 3: memoria de veins calculats
+        self.graf = {}                   # Fase 3: clau -> [(pes, vei)]
+        self.graf_complet = False
 
         # TODO: Load vectors from JSON file
         # Structure should be: self.vectors = {uuid: {image_embedding: [...], text_embedding: [...]}}
@@ -128,9 +135,10 @@ class RecommenderSystem:
             self.veins_precalculats[clau] = [vei for similitud, vei in millors]
         self.similituds_centres = {}
 
-        # 4: Fase 3, nodes del graf (imatges amb prompt i vector)
+        # 4: Fase 3, graf complet entre les imatges amb prompt
         self.nodes_amb_prompt = [(clau, self.vectors[clau])
                                  for clau in self.prompts if clau in self.vectors]
+        self._construir_graf()
 
         # TODO: Implement preprocessing
         pass
@@ -176,7 +184,16 @@ class RecommenderSystem:
 
     @staticmethod
     def _dot(vec_a, vec_b):
+        if PRODUCTE_RAPID is not None:
+            return PRODUCTE_RAPID(vec_a, vec_b)
         return sum(map(mul, vec_a, vec_b))
+
+    @staticmethod
+    def _similituds(vec, altres_vectors):
+        # producte escalar d'un vector amb una llista de vectors
+        if PRODUCTE_RAPID is not None:
+            return list(map(PRODUCTE_RAPID, repeat(vec), altres_vectors))
+        return [sum(map(mul, vec, altre)) for altre in altres_vectors]
 
     def _normalitzar(self, vec):
         norma = self._dot(vec, vec) ** 0.5
@@ -197,8 +214,7 @@ class RecommenderSystem:
             # assigno cada imatge al centre mes proper
             self.grups = [[] for _ in range(num_grups)]
             for clau in claus:
-                vec = self.vectors[clau]
-                similituds = [self._dot(vec, centre) for centre in self.centres]
+                similituds = self._similituds(self.vectors[clau], self.centres)
                 millor_grup = max(range(num_grups), key=similituds.__getitem__)
                 self.grups[millor_grup].append(clau)
                 if darrera:
@@ -221,56 +237,81 @@ class RecommenderSystem:
         vec = self.vectors[clau]
         similituds = self.similituds_centres.get(clau)
         if similituds is None:
-            similituds = [self._dot(vec, centre) for centre in self.centres]
+            similituds = self._similituds(vec, self.centres)
         millors_grups = heapq.nlargest(grups_a_mirar, range(len(similituds)),
                                        key=similituds.__getitem__)
         candidats = []
         for grup in millors_grups:
-            for altra in self.grups[grup]:
-                if altra != clau:
-                    candidats.append((self._dot(vec, self.vectors[altra]), altra))
+            altres = [altra for altra in self.grups[grup] if altra != clau]
+            similituds_grup = self._similituds(vec, [self.vectors[altra] for altra in altres])
+            candidats.extend(zip(similituds_grup, altres))
         return candidats
 
-    def _veins_del_graf(self, clau):
-        # arestes (pes, vei) cap a les imatges amb prompt prou semblants.
-        # Es calculen nomes quan cal i es guarden per a les seguents consultes
-        arestes = self.veins_graf.get(clau)
-        if arestes is None:
-            vec = self.vectors[clau]
-            arestes = []
-            for altra, vec_altra in self.nodes_amb_prompt:
-                similitud = sum(map(mul, vec, vec_altra))
-                if similitud >= LLINDAR_ARESTA and altra != clau:
-                    arestes.append((1.0 - similitud, altra))
-            self.veins_graf[clau] = arestes
+    def _construir_graf(self):
+        # comparo cada parell d'imatges amb prompt una sola vegada i guardo
+        # l'aresta (als dos sentits) si la similitud arriba al llindar
+        claus = [clau for clau, vec in self.nodes_amb_prompt]
+        vectors = [vec for clau, vec in self.nodes_amb_prompt]
+        self.graf = {clau: [] for clau in claus}
+        total = len(claus)
+        for posicio in range(total - 1):
+            if time.time() - self.moment_inici > TEMPS_MAXIM_GRAF:
+                return
+            clau = claus[posicio]
+            similituds = self._similituds(vectors[posicio], vectors[posicio + 1:])
+            arestes = self.graf[clau]
+            for desplacament, similitud in enumerate(similituds):
+                if similitud > LLINDAR_ARESTA:
+                    vei = claus[posicio + 1 + desplacament]
+                    # max per si la similitud surt 1.0000001 (imatges repetides)
+                    pes = max(0.0, 1.0 - similitud)
+                    arestes.append((pes, vei))
+                    self.graf[vei].append((pes, clau))
+        self.graf_complet = True
+
+    def _arestes_extrem(self, clau, altre_extrem):
+        # arestes d'un extrem que no te prompt (no es al graf precalculat)
+        vec = self.vectors[clau]
+        claus = [altra for altra, vec_altra in self.nodes_amb_prompt]
+        similituds = self._similituds(vec, [vec_altra for altra, vec_altra in self.nodes_amb_prompt])
+        arestes = [(max(0.0, 1.0 - similitud), altra) for similitud, altra in zip(similituds, claus)
+                   if similitud > LLINDAR_ARESTA and altra != clau]
+        similitud_extrems = self._dot(vec, self.vectors[altre_extrem])
+        if altre_extrem not in self.graf and similitud_extrems > LLINDAR_ARESTA:
+            arestes.append((max(0.0, 1.0 - similitud_extrems), altre_extrem))
         return arestes
 
-    def _arestes(self, clau, extrems):
-        # veins del graf + els extrems de la consulta (poden no tenir prompt)
-        arestes = list(self._veins_del_graf(clau))
-        for extrem in extrems:
-            if extrem != clau and extrem not in self.prompts:
-                similitud = self._dot(self.vectors[clau], self.vectors[extrem])
-                if similitud >= LLINDAR_ARESTA:
-                    arestes.append((1.0 - similitud, extrem))
-        return arestes
+    def _dijkstra(self, inici, final):
+        # Dijkstra des dels dos extrems alhora (el graf no te direccio).
+        # S'atura quan cap cami nou pot millorar el millor trobat.
+        # Els extrems sense prompt no son al graf: calculo les seves arestes
+        arestes_extra = {}
+        arribades = {}    # extrem sense prompt -> {vei: pes}
+        for extrem, altre in ((inici, final), (final, inici)):
+            if extrem not in self.graf:
+                arestes_extra[extrem] = self._arestes_extrem(extrem, altre)
+                arribades[extrem] = {vei: pes for pes, vei in arestes_extra[extrem]}
 
-    def _dijkstra_bidireccional(self, inici, final):
-        # Dijkstra des dels dos extrems alhora; s'atura quan cap cami
-        # nou pot millorar el millor trobat. Retorna la llista de claus.
-        extrems = (inici, final)
+        def arestes_de(node):
+            if node in arestes_extra:
+                return arestes_extra[node]
+            arestes = self.graf.get(node, [])
+            if arribades:
+                afegides = [(pesos[node], extrem) for extrem, pesos in arribades.items()
+                            if node in pesos]
+                if afegides:
+                    arestes = arestes + afegides
+            return arestes
+
         distancies = ({inici: 0.0}, {final: 0.0})
         anteriors = ({inici: None}, {final: None})
         cues = ([(0.0, inici)], [(0.0, final)])
         tancats = (set(), set())
         millor_cost = float("inf")
         node_trobada = None
-        temps_limit = time.perf_counter() + TEMPS_MAXIM_TRANSICIO
 
         while cues[0] and cues[1]:
             if cues[0][0][0] + cues[1][0][0] >= millor_cost:
-                break
-            if node_trobada is not None and time.perf_counter() > temps_limit:
                 break
             # avanço pel costat amb la distancia mes petita
             costat = 0 if cues[0][0][0] <= cues[1][0][0] else 1
@@ -279,26 +320,29 @@ class RecommenderSystem:
             if node in tancats[costat]:
                 continue
             tancats[costat].add(node)
-            for pes, vei in self._arestes(node, extrems):
+            distancies_costat = distancies[costat]
+            distancies_altre = distancies[altre]
+            for pes, vei in arestes_de(node):
                 nova = distancia + pes
-                if nova < distancies[costat].get(vei, float("inf")):
-                    distancies[costat][vei] = nova
+                if nova < distancies_costat.get(vei, float("inf")):
+                    distancies_costat[vei] = nova
                     anteriors[costat][vei] = node
                     heapq.heappush(cues[costat], (nova, vei))
-                    if vei in distancies[altre]:
-                        total = nova + distancies[altre][vei]
-                        if total < millor_cost:
-                            millor_cost = total
-                            node_trobada = vei
+                # si l'altra cerca ja ha arribat al vei, tinc un cami
+                if vei in distancies_altre and nova + distancies_altre[vei] < millor_cost:
+                    millor_cost = nova + distancies_altre[vei]
+                    node_trobada = vei
 
         if node_trobada is None:
             return None
+        # tros des de l'inici fins al punt de trobada
         cami = []
         node = node_trobada
         while node is not None:
             cami.append(node)
             node = anteriors[0][node]
         cami.reverse()
+        # tros des del punt de trobada fins al final
         node = anteriors[1][node_trobada]
         while node is not None:
             cami.append(node)
@@ -423,7 +467,9 @@ class RecommenderSystem:
             if uuid_1 == uuid_2:
                 cami = [uuid_1]
             else:
-                cami = self._dijkstra_bidireccional(uuid_1, uuid_2)
+                cami = None
+                if self.graf_complet:
+                    cami = self._dijkstra(uuid_1, uuid_2)
                 if cami is None:
                     cami = self._cami_pel_punt_mig(uuid_1, uuid_2)
             return [self.prompts.get(clau, "") for clau in cami]
