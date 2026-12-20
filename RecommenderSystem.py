@@ -39,8 +39,9 @@ VEINS_PRECALCULATS = 10    # veins que es guarden per cada imatge
 # llindar. El pes de l'aresta es 1 - similitud i el cami es el de pes minim.
 LLINDAR_ARESTA = 0.70
 # seguretat: si construir el graf tarda mes d'aixo (des del constructor),
-# la Fase 3 fa servir el cami pel punt mig (el limit de Gradescope es 600 s)
-TEMPS_MAXIM_GRAF = 480
+# paro i la resta d'arestes es calculen (exactes) durant les consultes
+# nomes per a les imatges que visita el Dijkstra. Limit de Gradescope: 600 s
+TEMPS_MAXIM_GRAF = 330
 
 
 class Gallery:
@@ -106,7 +107,10 @@ class RecommenderSystem:
         self.veins_precalculats = {}     # Fase 2: clau -> [claus ordenades]
         self.nodes_amb_prompt = []       # Fase 3: [(clau, vector)]
         self.graf = {}                   # Fase 3: clau -> [(pes, vei)]
-        self.graf_complet = False
+        self.ordre_nodes = []            # Fase 3: claus en l'ordre del graf
+        self.posicio_node = {}           # Fase 3: clau -> posicio
+        self.files_fetes = 0             # Fase 3: files del graf acabades
+        self.completats_tard = set()     # Fase 3: nodes acabats a les consultes
 
         # TODO: Load vectors from JSON file
         # Structure should be: self.vectors = {uuid: {image_embedding: [...], text_embedding: [...]}}
@@ -252,11 +256,14 @@ class RecommenderSystem:
         # l'aresta (als dos sentits) si la similitud arriba al llindar
         claus = [clau for clau, vec in self.nodes_amb_prompt]
         vectors = [vec for clau, vec in self.nodes_amb_prompt]
+        self.ordre_nodes = claus
+        self.posicio_node = {clau: posicio for posicio, clau in enumerate(claus)}
         self.graf = {clau: [] for clau in claus}
         total = len(claus)
+        self.files_fetes = 0
         for posicio in range(total - 1):
             if time.time() - self.moment_inici > TEMPS_MAXIM_GRAF:
-                return
+                break
             clau = claus[posicio]
             similituds = self._similituds(vectors[posicio], vectors[posicio + 1:])
             arestes = self.graf[clau]
@@ -267,7 +274,30 @@ class RecommenderSystem:
                     pes = max(0.0, 1.0 - similitud)
                     arestes.append((pes, vei))
                     self.graf[vei].append((pes, clau))
-        self.graf_complet = True
+            self.files_fetes = posicio + 1
+        if self.files_fetes >= total - 1:
+            self.files_fetes = total
+        # arestes ordenades de mes curta a mes llarga: el Dijkstra pot parar
+        # de mirar-les quan ja no poden millorar el cami trobat
+        for arestes in self.graf.values():
+            arestes.sort()
+
+    def _arestes_node(self, clau):
+        # arestes completes d'un node del graf. Si el preprocess no va acabar
+        # totes les files, a aquest node li falten les arestes cap als nodes
+        # de les files no fetes: les calculo ara (nomes un cop)
+        posicio = self.posicio_node[clau]
+        if posicio >= self.files_fetes and clau not in self.completats_tard:
+            vec = self.vectors[clau]
+            pendents = self.ordre_nodes[self.files_fetes:]
+            similituds = self._similituds(vec, [self.vectors[altra] for altra in pendents])
+            arestes = self.graf[clau]
+            for similitud, altra in zip(similituds, pendents):
+                if similitud > LLINDAR_ARESTA and altra != clau:
+                    arestes.append((max(0.0, 1.0 - similitud), altra))
+            arestes.sort()
+            self.completats_tard.add(clau)
+        return self.graf[clau]
 
     def _arestes_extrem(self, clau, altre_extrem):
         # arestes d'un extrem que no te prompt (no es al graf precalculat)
@@ -279,6 +309,7 @@ class RecommenderSystem:
         similitud_extrems = self._dot(vec, self.vectors[altre_extrem])
         if altre_extrem not in self.graf and similitud_extrems > LLINDAR_ARESTA:
             arestes.append((max(0.0, 1.0 - similitud_extrems), altre_extrem))
+        arestes.sort()
         return arestes
 
     def _dijkstra(self, inici, final):
@@ -295,12 +326,12 @@ class RecommenderSystem:
         def arestes_de(node):
             if node in arestes_extra:
                 return arestes_extra[node]
-            arestes = self.graf.get(node, [])
+            arestes = self._arestes_node(node) if node in self.graf else []
             if arribades:
                 afegides = [(pesos[node], extrem) for extrem, pesos in arribades.items()
                             if node in pesos]
                 if afegides:
-                    arestes = arestes + afegides
+                    arestes = sorted(arestes + afegides)
             return arestes
 
         distancies = ({inici: 0.0}, {final: 0.0})
@@ -324,6 +355,8 @@ class RecommenderSystem:
             distancies_altre = distancies[altre]
             for pes, vei in arestes_de(node):
                 nova = distancia + pes
+                if nova >= millor_cost:
+                    break      # la resta d'arestes son encara mes llargues
                 if nova < distancies_costat.get(vei, float("inf")):
                     distancies_costat[vei] = nova
                     anteriors[costat][vei] = node
@@ -467,9 +500,7 @@ class RecommenderSystem:
             if uuid_1 == uuid_2:
                 cami = [uuid_1]
             else:
-                cami = None
-                if self.graf_complet:
-                    cami = self._dijkstra(uuid_1, uuid_2)
+                cami = self._dijkstra(uuid_1, uuid_2)
                 if cami is None:
                     cami = self._cami_pel_punt_mig(uuid_1, uuid_2)
             return [self.prompts.get(clau, "") for clau in cami]

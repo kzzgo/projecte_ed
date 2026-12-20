@@ -4,19 +4,20 @@ SearchMetadata.py : cerques per metadades (Func6)
 """
 
 
-from bisect import bisect_right
-
-# separador entre prompts dins el text unit (no pot apareixer en un prompt)
-SEPARADOR = "\x00"
-
-
 class SearchMetadata:
 
     def __init__(self, image_data):
         self.data = image_data
+        # si ImageData ja té l'index de prompts (es construeix mentre es
+        # carreguen les imatges) el faig servir directament
+        self.te_index = (hasattr(image_data, "index_trossos")
+                         and hasattr(image_data, "index_fragments")
+                         and hasattr(image_data, "mida_maxima_fragment")
+                         and hasattr(image_data, "text_prompts"))
         # llista (uuid, prompt) per no cridar get_prompt a cada cerca
         self.prompts = []
-        self._crear_index()
+        if not self.te_index:
+            self._crear_index()
 
     def _crear_index(self):
         self.prompts = []
@@ -25,19 +26,6 @@ class SearchMetadata:
             if text is not None:
                 self.prompts.append((uuid, str(text)))
         self.mida = len(self.data)
-
-        # tots els prompts units en un sol text, amb la posicio on comenca
-        # cadascun: aixi una cerca es un str.find sobre un unic string
-        self.uuids_ordenats = [uuid for uuid, text in self.prompts]
-        self.inicis = []
-        posicio = 0
-        for uuid, text in self.prompts:
-            self.inicis.append(posicio)
-            posicio += len(text) + 1
-        self.text_unit = SEPARADOR.join(text for uuid, text in self.prompts)
-        # el separador dins un prompt trencaria la cerca: en aquest cas
-        # faig servir la cerca simple
-        self.cerca_rapida = all(SEPARADOR not in text for uuid, text in self.prompts)
 
     def _cerca(self, getter, sub: str) -> list:
         resultat = []
@@ -54,26 +42,41 @@ class SearchMetadata:
         if sub is None:
             return []
         sub = str(sub)
+        if self.te_index:
+            return self._prompt_amb_index(sub)
         # si han canviat les imatges torno a fer la llista
         if self.mida != len(self.data):
             self._crear_index()
-        if not self.cerca_rapida or SEPARADOR in sub or sub == "":
-            return [uuid for uuid, text in self.prompts if sub in text]
+        return [uuid for uuid, text in self.prompts if sub in text]
 
-        resultat = []
-        text_unit = self.text_unit
-        inicis = self.inicis
-        total_prompts = len(inicis)
-        posicio = text_unit.find(sub)
-        while posicio != -1:
-            # prompt on ha aparegut la subcadena
-            index_prompt = bisect_right(inicis, posicio) - 1
-            resultat.append(self.uuids_ordenats[index_prompt])
-            # salto al prompt seguent (cada uuid nomes un cop)
-            if index_prompt + 1 >= total_prompts:
-                break
-            posicio = text_unit.find(sub, inicis[index_prompt + 1])
-        return resultat
+    def _prompt_amb_index(self, sub: str) -> list:
+        textos = self.data.text_prompts
+        mida = len(sub)
+        # subcadenes curtes: no hi ha trossos, miro tots els prompts
+        if mida < 3:
+            return [uuid for uuid, text in textos.items() if sub in text]
+
+        # sense espais: la subcadena cau dins d'una paraula -> resposta directa
+        if (self.data.fragments_actius and mida <= self.data.mida_maxima_fragment
+                and sub.split() == [sub]):
+            conjunt = self.data.index_fragments.get(sub)
+            return list(conjunt) if conjunt else []
+
+        index = self.data.index_trossos
+        conjunts = []
+        for posicio in range(mida - 2):
+            conjunt = index.get(sub[posicio:posicio + 3])
+            if not conjunt:
+                return []          # algun tros no apareix enlloc
+            conjunts.append(conjunt)
+        # amb 3 lletres el conjunt ja es la resposta exacta
+        if mida == 3:
+            return list(conjunts[0])
+        # candidats: els que tenen tots els trossos (començo pel conjunt
+        # mes petit) i despres comprovo la subcadena sencera
+        conjunts.sort(key=len)
+        candidats = conjunts[0].intersection(*conjunts[1:])
+        return [uuid for uuid in candidats if sub in textos[uuid]]
 
     def model(self, sub: str) -> list:
         return self._cerca(self.data.get_model, sub)
