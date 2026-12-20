@@ -41,7 +41,7 @@ LLINDAR_ARESTA = 0.70
 # seguretat: si construir el graf tarda mes d'aixo (des del constructor),
 # paro i la resta d'arestes es calculen (exactes) durant les consultes
 # nomes per a les imatges que visita el Dijkstra. Limit de Gradescope: 600 s
-TEMPS_MAXIM_GRAF = 330
+TEMPS_MAXIM_GRAF = 520
 
 
 class Gallery:
