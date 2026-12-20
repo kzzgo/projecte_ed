@@ -401,8 +401,10 @@ class RecommenderSystem:
             top_final = cua_final[0][0]
             if top_inici + top_final >= millor_cost:
                 break
-            # avanço pel costat amb la distancia mes petita
-            if top_inici <= top_final:
+            # avanço pel costat amb la cua mes petita: si un extrem es en una
+            # zona densa i l'altre en una zona buida, la cerca avança sobretot
+            # per la buida (el criteri d'aturada es valid triant qualsevol costat)
+            if len(cua_inici) <= len(cua_final):
                 cua, dist, anterior, tancats = cua_inici, dist_inici, anterior_inici, tancats_inici
                 dist_altre, tancats_altre, top_altre = dist_final, tancats_final, top_final
             else:
